@@ -32,7 +32,7 @@ rm -rf "$ROOT" "$IMG" "$IMG.gz"
 
 # Everything that must see uid 0 runs in one fakeroot session.
 fakeroot -- bash -euo pipefail -c '
-ROOT=$1 TAR=$2 IMG=$3 SIZE=$4 REL=$5
+ROOT=$1 TAR=$2 IMG=$3 SIZE=$4 REL=$5 SETUP=$6
 mkdir -p "$ROOT"
 tar -xpzf "$TAR" -C "$ROOT" --numeric-owner
 
@@ -41,15 +41,16 @@ printf "127.0.0.1 localhost\n127.0.1.1 ubuntu\n" > "$ROOT/etc/hosts"
 mkdir -p "$ROOT/root" && chmod 700 "$ROOT/root"
 cat > "$ROOT/etc/motd" <<EOF
 
-  Ubuntu Base $REL on /dev/vda, mounted by unkernel (Linux-on-Windows).
-  The kernel reads this ext4 disk through virtio-blk; files are real,
-  but ELF programs cannot run (LKL has no user mode). Use ush builtins.
+  Ubuntu Base $REL on /dev/vda, run by unkernel (Linux-on-Windows).
+  unkernel-setup [MIRROR...] installs sudo, network tools and common
+  utilities, and points apt at nearer mirrors.
 
 EOF
+install -m 755 "$SETUP" "$ROOT/usr/local/sbin/unkernel-setup"
 
 mkfs.ext4 -q -F -L ubuntu-root -O ^metadata_csum_seed,^orphan_file \
     -E root_owner=0:0 -d "$ROOT" "$IMG" "$SIZE"
-' _ "$ROOT" "$DL/$TAR" "$IMG" "$SIZE" "$REL"
+' _ "$ROOT" "$DL/$TAR" "$IMG" "$SIZE" "$REL" "$WORK/ubuntu-setup.sh"
 
 e2fsck -fn "$IMG" | tail -2
 dumpe2fs -h "$IMG" 2>/dev/null | grep -E "^(Block count|Free blocks|Block size|Filesystem features)"

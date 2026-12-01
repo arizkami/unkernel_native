@@ -79,6 +79,8 @@ LKL has no user mode of its own, so `src/linux/` supplies one. It runs unmodifie
   - LKL tasks have no `mm`, so the kernel cannot produce `/proc/PID/maps`. Opening it returns an unlinked file with the text of the process's region map instead: glibc's `pthread_getattr_np` reads it to find the main thread's stack, and JavaScriptCore and V8 abort without it.
   - `io_uring_setup` returns `ENOSYS`: its rings are kernel pages shared with the process, which a host copy cannot be. libuv falls back to epoll.
   - LKL tasks are kernel threads, so LKL queues no siginfo with a signal: what `signalfd` or `sigtimedwait` returns has no sender or code. For SIGCHLD to a process that blocks it in every thread, the runtime records the child's exit, sends the signal into LKL, and fills in `CLD_*`, pid and status when it is read back. `script` (util-linux) relies on this to notice that its child exited. `rt_sigtimedwait` gives up residency while it waits, like other blocking calls of fork-domain members.
+  - A SIGCHLD for a parent with a handler must also interrupt the call it may be blocked in. LKL ignores SIGCHLD (its own tasks send it), so the runtime sends another signal the thread does not block and drops it when it is collected. These signals come from a host thread whose LKL task keeps root credentials, since the exiting child may have dropped them.
+  - LKL tasks start with the host's root credentials: forked processes and threads get their creator's uid, gid and supplementary groups right after they are created, so `sudo -u`, `setpriv` and daemons that drop privileges keep them in their children.
 - **fork.** Windows gives one address space, so a forked child lives at the same addresses as its parent. Processes that share addresses this way form a *domain*, and one member at a time is *resident*: its pages are the ones in memory. The others keep a *view*: their mappings plus private copies of the pages that differ.
   - After `fork`, the domain's private writable memory is made read-only. The first write to a page faults, every non-resident member that still relies on that page gets its own copy, and the write goes ahead (copy-on-write, in `mm::cow_fault`).
   - Stacks cannot be read-only, because Windows writes exception frames below `rsp`. Each member keeps full copies of the stack pages instead, shared between members, and write watching (`GetWriteWatch`) finds the few pages a swap must rewrite. Stacks are committed whole, but the pages write watching has never seen written are recorded as zero without being read, so forking a process with many 8 MiB thread stacks (Node) stays cheap.
@@ -108,8 +110,10 @@ JavaScript runtimes work, JIT included: Node.js 22 (`apt install nodejs`) and Bu
 - **ICMP echo** (`ping`) uses `IcmpSendEcho`, which needs no raw sockets.
 - **Port forwarding:** `-p 8080:80` makes host `127.0.0.1:8080` reach guest port 80. `-p any:8080:80` listens on all interfaces.
 - `--no-net` leaves the device out; only `lo` is brought up.
+- **Slow mirrors:** `archive.ubuntu.com` can be slow or unreachable from some networks (apt sits at "Waiting for headers"). `unkernel-setup MIRROR...` in the guest (from `kernel/ubuntu-setup.sh`, installed by the image build) makes apt try the given mirrors first and `archive.ubuntu.com` last, then installs `sudo`, the network tools (`ping`, `ip`, `ifconfig`, `curl`, `wget`, `dig`, `nc`, `traceroute`) and common utilities (`htop`, `lsof`, `file`, `less`, `nano`, `vim.tiny`, `zip`/`unzip`, ...).
 
 ```powershell
+.\.bin\unkernel.exe -d .bin\ubuntu.img -r /dev/vda -c "unkernel-setup http://mirror1.ku.ac.th/ubuntu/"
 .\.bin\unkernel.exe -d .bin\ubuntu.img -r /dev/vda -c "apt update"
 .\.bin\unkernel.exe -d .bin\ubuntu.img -r /dev/vda -p 8080:80     # then serve on port 80 inside
 ```

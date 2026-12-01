@@ -49,6 +49,16 @@ struct PLock {
 };
 
 u64 sigbit(int sig) { return 1ull << (sig - 1); }
+// A signal to send through LKL to interrupt a thread blocked there (see
+// notify_exit), dropped when collected: one the thread does not block, and
+// that LKL does not ignore, rarely used ones first. 0 if there is none.
+int wake_sig(u64 mask) {
+    static const int kOrder[] = {16 /* SIGSTKFLT */, 30 /* SIGPWR */, 31 /* SIGSYS */, 64, 63, 62, 61, 60,
+                                 23 /* SIGURG */, 28 /* SIGWINCH */, 1, 2, 3, 10, 12, 13, 14, 15, 24, 25, 26, 27, 29};
+    for (int sig : kOrder)
+        if (!(mask & sigbit(sig))) return sig;
+    return 0;
+}
 constexpr u64 kUnblockable = (1ull << (abi::SIGKILL - 1)) | (1ull << (abi::SIGSTOP - 1));
 
 bool default_ignored(int sig) {
@@ -107,6 +117,33 @@ void clear_child_tid(Thread* t) {
 
 enum StartKind { kSpawn, kFork, kThread };
 
+// A new task starts with the host's (root) credentials: a fork child or a
+// thread takes its creator's uid, gid and groups as Linux's clone would.
+struct Creds {
+    bool valid = false;
+    std::uint32_t uid[3] = {}, gid[3] = {};
+    std::vector<std::uint32_t> groups;
+
+    void capture() {  // on the creating thread
+        valid = lkl(nr::getresuid, reinterpret_cast<i64>(&uid[0]), reinterpret_cast<i64>(&uid[1]),
+                    reinterpret_cast<i64>(&uid[2])) == 0 &&
+                lkl(nr::getresgid, reinterpret_cast<i64>(&gid[0]), reinterpret_cast<i64>(&gid[1]),
+                    reinterpret_cast<i64>(&gid[2])) == 0;
+        i64 n = lkl(nr::getgroups, 0, 0);
+        if (n > 0) {
+            groups.resize(static_cast<std::size_t>(n));
+            n = lkl(nr::getgroups, n, reinterpret_cast<i64>(groups.data()));
+            groups.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+        }
+    }
+    void apply() const {  // on the new task, still root; uid last, which drops the right to change the rest
+        if (!valid) return;
+        lkl(nr::setgroups, static_cast<i64>(groups.size()), reinterpret_cast<i64>(groups.data()));
+        lkl(nr::setresgid, gid[0], gid[1], gid[2]);
+        lkl(nr::setresuid, uid[0], uid[1], uid[2]);
+    }
+};
+
 struct Start {
     StartKind kind = kThread;
     Thread* t = nullptr;
@@ -114,6 +151,7 @@ struct Start {
     int share_from = 0;
     unsigned share_flags = 0;
     const SpawnSpec* spawn = nullptr;
+    Creds creds;
     u64 ptid = 0, ctid = 0;
     bool set_ptid = false, set_ctid = false;
     HANDLE ready = nullptr;
@@ -167,10 +205,41 @@ void close_cloexec_fds() {
     }
 }
 
+// Signals the runtime sends on its own behalf (notify_exit) must not depend
+// on the credentials of the task that happens to send them: an exiting child
+// may have dropped root. A host thread whose LKL task keeps the host's root
+// credentials sends them.
+void kill_as_host(int tid, int sig) {
+    static CRITICAL_SECTION cs;
+    static HANDLE ev;
+    static std::vector<std::pair<int, int>> queue;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        InitializeCriticalSection(&cs);
+        ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE h = CreateThread(nullptr, kHostStack, [](void*) -> DWORD {
+            for (;;) {
+                WaitForSingleObject(ev, INFINITE);
+                std::vector<std::pair<int, int>> v;
+                EnterCriticalSection(&cs);
+                v.swap(queue);
+                LeaveCriticalSection(&cs);
+                for (auto [t, s] : v) lkl(nr::tgkill, t, t, s);
+                if (!v.empty()) ++g_sig_epoch;
+            }
+        }, nullptr, 0, nullptr);
+        if (h) CloseHandle(h);
+    });
+    EnterCriticalSection(&cs);
+    queue.emplace_back(tid, sig);
+    LeaveCriticalSection(&cs);
+    SetEvent(ev);
+}
+
 void notify_exit(Process* p) {
     bool drop_parent_ref = false;
     std::vector<Process*> orphans;
-    int lkl_tid = 0;
+    int lkl_tid = 0, lkl_sig = abi::SIGCHLD;
     {
         PLock l;
         p->exited = true;
@@ -195,6 +264,21 @@ void notify_exit(Process* p) {
                 par->chld_set = true;
                 lkl_tid = par->threads.front()->tid;
                 par->lkl_signal_hint = true;
+            } else if (a.handler > abi::SIG_IGN) {
+                // The thread to run the handler may sit in a blocking LKL call
+                // (poll and the like), which only a signal there interrupts.
+                // SIGCHLD cannot do it (LKL ignores it: its own tasks send it),
+                // so another one does (wake_sig), and drain_lkl drops that.
+                par->pending |= sigbit(abi::SIGCHLD);
+                for (Thread* o : par->threads) {
+                    int w = (o->sigmask & sigbit(abi::SIGCHLD)) ? 0 : wake_sig(o->sigmask);
+                    if (!o->tid || !w) continue;
+                    lkl_tid = o->tid;
+                    lkl_sig = w;
+                    ++par->wakes[w];
+                    par->lkl_signal_hint = true;
+                    break;
+                }
             } else {
                 par->pending |= sigbit(abi::SIGCHLD);
             }
@@ -204,10 +288,7 @@ void notify_exit(Process* p) {
         }
     }
     for (Process* c : orphans) unref(c);
-    if (lkl_tid) {
-        lkl(nr::tgkill, lkl_tid, lkl_tid, abi::SIGCHLD);
-        ++g_sig_epoch;
-    }
+    if (lkl_tid) kill_as_host(lkl_tid, lkl_sig);
     SetEvent(p->exited_event);
     if (drop_parent_ref) unref(p);
 }
@@ -277,6 +358,7 @@ DWORD WINAPI thread_main(void* arg) {
         return 0;
     }
     if (s->kind != kThread) p->pid = t->tid;
+    s->creds.apply();
     u64 mask = t->sigmask & ~kUnblockable;
     lkl(nr::rt_sigprocmask, abi::SIG_SETMASK, reinterpret_cast<i64>(&mask), 0, 8);
 
@@ -490,6 +572,11 @@ void drain_lkl(Thread* t) {
         i64 r = lkl(nr::rt_sigtimedwait, reinterpret_cast<i64>(&set), reinterpret_cast<i64>(&info),
                     reinterpret_cast<i64>(&ts), 8);
         if (r <= 0 || r > abi::NSIG) break;
+        {  // ours from notify_exit? LKL keeps no siginfo to tell it from another
+            std::atomic<int>& wk = t->proc->wakes[r];
+            int w = wk.load();
+            if (w > 0 && wk.compare_exchange_strong(w, w - 1)) continue;
+        }
         if (r == abi::SIGCHLD) {  // unblocked: the handler gets it, not signalfd
             int c, pid, st;
             chld_info(t->proc, &c, &pid, &st);
@@ -750,6 +837,7 @@ i64 sys_clone(Thread* t, Frame* f, u64 flags, u64 newsp, u64 ptid, u64 ctid, u64
     s.frame.rax = 0;
     if (newsp) s.frame.rsp = newsp;
     s.share_from = t->tid;
+    s.creds.capture();
     s.ptid = ptid;
     s.ctid = ctid;
     s.set_ctid = (flags & abi::CLONE_CHILD_SETTID) != 0;

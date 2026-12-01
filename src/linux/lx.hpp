@@ -202,6 +202,7 @@ struct Process {
     // signalfd or sigtimedwait, which see no siginfo from LKL (see chld_info).
     std::pair<int, int> chld{0, 0};  // guarded by the process lock
     std::atomic<bool> chld_set{false};
+    std::atomic<int> wakes[abi::NSIG + 1] = {};  // wake signals sent through LKL, not yet collected
 
     // vfork child (CLONE_VM) running in the parent's memory until exec or exit
     Process* lender = nullptr;

@@ -241,8 +241,8 @@ if ($Ubuntu) {
     Step "ubuntu: Ubuntu Base $UbuntuRelease -> ext4 ($DiskSize) on $Remote"
     New-Item -ItemType Directory -Force $UbuntuOut | Out-Null
     Invoke-Native ssh @($Remote, "mkdir -p ~/unkernel_native")
-    Invoke-Native scp @("-q", (Join-Path $Root "kernel\build-ubuntu.sh"), "${Remote}:unkernel_native/")
-    Invoke-Native ssh @($Remote, "cd ~/unkernel_native && sed -i 's/\r$//' build-ubuntu.sh && bash build-ubuntu.sh $UbuntuRelease $DiskSize")
+    Invoke-Native scp @("-q", (Join-Path $Root "kernel\build-ubuntu.sh"), (Join-Path $Root "kernel\ubuntu-setup.sh"), "${Remote}:unkernel_native/")
+    Invoke-Native ssh @($Remote, "cd ~/unkernel_native && sed -i 's/\r$//' build-ubuntu.sh ubuntu-setup.sh && bash build-ubuntu.sh $UbuntuRelease $DiskSize")
     foreach ($f in "ubuntu.img.gz", "ubuntu.release") {
         Invoke-Native scp @("-q", "${Remote}:unkernel_native/out/$f", (Join-Path $UbuntuOut $f))
     }
