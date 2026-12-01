@@ -1,0 +1,6 @@
+This file lives in initramfs.img and was unpacked into the kernel's rootfs.
+
+Try:
+  ls -l /            cat /proc/version     dmesg | tail
+  sysinfo            tree /etc             syscall getpid
+  win2lx C:\Windows\win.ini /tmp/      lx2win /proc/meminfo meminfo.txt

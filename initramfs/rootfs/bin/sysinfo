@@ -1,0 +1,10 @@
+#!/bin/sh
+# Example script stored in the initramfs; ush runs #!/bin/sh files directly.
+echo "== uname"
+uname -a
+echo "== memory"
+free
+echo "== file systems"
+df
+echo "== tasks"
+ps

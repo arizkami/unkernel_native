@@ -1,0 +1,10 @@
+# Build outputs: the exe, the kernel object, LLVM, disk images
+/.bin/
+/build/
+*.img
+*.img.gz
+*.obj
+*.o
+*.pdb
+*.exe
+*.log

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs once at boot, after initramfs.img is unpacked and /proc /sys /dev /tmp
+# are mounted. Plain ush syntax.
+export TERM=xterm-256color
+date > /var/log/boot.log
+uname -a >> /var/log/boot.log

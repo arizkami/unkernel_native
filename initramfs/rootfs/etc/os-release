@@ -1,0 +1,4 @@
+NAME="unkernel native"
+ID=unkernel
+PRETTY_NAME="unkernel native (Linux on Windows, LKL)"
+HOME_URL="https://unkernel.dev"
