@@ -41,10 +41,19 @@ CRITICAL_SECTION g_lock;
 CONDITION_VARIABLE g_cv = CONDITION_VARIABLE_INIT;
 std::map<u64, Reg> g_regions;
 std::map<u64, std::pair<u64, Domain*>> g_cow;  // start -> (end, domain): ranges of domains with 2+ members
+// Watched pages whose write-watch bit we reset: they may hold data although
+// GetWriteWatch no longer reports them. Every other committed page of a
+// watched range that it does not report was never written: it reads as zero.
+std::set<u64> g_unwatched;
 std::vector<Domain*> g_domains;
 u64 g_arena = 0, g_arena_end = 0;
 std::map<u64, u64> g_free;  // arena free ranges: start -> end
 std::set<u64> g_outside;    // 64 KiB granules reserved outside the arena
+// The low zone: placeholder reservations (start -> end) that keep Windows out
+// of the addresses fixed-address executables are linked at. A chunk becomes
+// granules in g_outside when a mapping first needs it.
+constexpr u64 kLowStart = 0x10000, kLowEnd = 0x80000000, kLowChunk = 64ull << 20;
+std::map<u64, u64> g_low;
 std::atomic<u64> g_committed{0};
 
 struct Lock {
@@ -129,9 +138,26 @@ bool arena_is_free(u64 a, u64 b) {
     return it->first <= a && it->second >= b;
 }
 
+// Turns the low-zone chunk holding g (if any) into individually reserved,
+// write-watched granules owned by g_outside.
+bool take_low(u64 g) {
+    auto it = g_low.upper_bound(g);
+    if (it == g_low.begin()) return false;
+    --it;
+    if (g >= it->second) return false;
+    u64 s = it->first, e = it->second;
+    g_low.erase(it);
+    VirtualFree(reinterpret_cast<void*>(s), 0, MEM_RELEASE);
+    for (u64 x = s; x < e; x += kGranule)
+        if (VirtualAlloc(reinterpret_cast<void*>(x), kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS))
+            g_outside.insert(x);
+    return g_outside.count(g) != 0;
+}
+
 bool reserve_outside(u64 a, u64 b) {
     for (u64 g = a & ~(kGranule - 1); g < b; g += kGranule) {
         if (g_outside.count(g)) continue;
+        if (take_low(g)) continue;
         if (g < g_arena_end && g + kGranule > g_arena) return false;
         if (!VirtualAlloc(reinterpret_cast<void*>(g), kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS))
             return false;
@@ -272,14 +298,16 @@ bool in_cow(u64 a, u64 b) {
 }
 
 void decommit(u64 a, u64 b) {
-    u64 n = 0;
-    for_each_committed(a, b, [&](u64 s, u64 e) { n += e - s; });
+    // One call per committed run: outside the arena every 64 KiB granule is a
+    // reservation of its own, and VirtualFree fails on a range spanning two,
+    // which would leave the old contents for the next mapping there.
+    std::vector<std::pair<u64, u64>> runs;
+    for_each_committed(a, b, [&](u64 s, u64 e) { runs.emplace_back(s, e); });
     for (Domain* d : g_domains)
         d->hot_mem.erase(d->hot_mem.lower_bound(a), d->hot_mem.lower_bound(b));
-    if (n) {
-        VirtualFree(reinterpret_cast<void*>(a), b - a, MEM_DECOMMIT);
-        g_committed -= n;
-    }
+    g_unwatched.erase(g_unwatched.lower_bound(a), g_unwatched.lower_bound(b));
+    for (auto [s, e] : runs)
+        if (VirtualFree(reinterpret_cast<void*>(s), e - s, MEM_DECOMMIT)) g_committed -= e - s;
 }
 
 // Removes [a, b) from the region map: decommits and returns arena space.
@@ -384,6 +412,26 @@ u64 reserve(u64 len, u64 hint, u64 close_to, u64 align) {
         if (best) {
             arena_take(best, best + len);
             return best;
+        }
+        // Code in the low zone (a fixed-address executable): a free spot there.
+        if (close_to < kLowEnd + kNearRange) {
+            u64 g0 = close_to & ~(kGranule - 1);
+            u64 n = (len + kGranule - 1) / kGranule;
+            auto unmapped = [&](u64 x) {
+                if (x < kLowStart || x + n * kGranule > kLowEnd) return false;
+                auto r = g_regions.lower_bound(x);
+                if (r != g_regions.end() && r->first < x + n * kGranule) return false;
+                if (r != g_regions.begin() && std::prev(r)->second.end > x) return false;
+                for (u64 k = 0; k < n; ++k) {
+                    u64 g = x + k * kGranule;
+                    if (!g_outside.count(g) && !take_low(g)) return false;
+                }
+                return true;
+            };
+            for (u64 d = 0; d < kNearRange; d += kGranule) {
+                if (unmapped(g0 + d)) return g0 + d;
+                if (d && g0 >= d && unmapped(g0 - d)) return g0 - d;
+            }
         }
         return 0;
     }
@@ -567,6 +615,29 @@ void release_all(Process* p) {
     }
 }
 
+std::string maps_text(Process* p) {
+    Lock l;
+    std::string out;
+    char line[160];
+    for (auto& [a, r] : g_regions) {
+        if (r.owner != p && !(p->lender && r.owner == p->lender)) continue;
+        if (r.kind == kStubs) continue;
+        const char* name = r.kind == kStack ? "[stack]" : r.kind == kBrk ? "[heap]" : "";
+        if (r.kind == kImage && !p->exe.empty()) name = p->exe.c_str();
+        int n = std::snprintf(line, sizeof line, "%08llx-%08llx %c%c%c%c 00000000 00:00 0", static_cast<unsigned long long>(a),
+                              static_cast<unsigned long long>(r.end), (r.prot & abi::PROT_READ) ? 'r' : '-',
+                              (r.prot & abi::PROT_WRITE) ? 'w' : '-', (r.prot & abi::PROT_EXEC) ? 'x' : '-',
+                              (r.flags & abi::MAP_SHARED) ? 's' : 'p');
+        out.append(line, static_cast<std::size_t>(n));
+        if (*name) {
+            out.append(n < 73 ? static_cast<std::size_t>(73 - n) : 1, ' ');
+            out += name;
+        }
+        out += '\n';
+    }
+    return out;
+}
+
 bool region_info(u64 addr, Region* out) {
     Lock l;
     auto it = g_regions.upper_bound(addr);
@@ -657,25 +728,33 @@ void cow_update(Domain* d) {
 }
 
 // Brings hot_mem up to date: pages written since the last call are read again,
-// as are committed stack pages it does not know yet.
+// as are committed stack pages it does not know yet. Stacks are committed
+// whole but mostly never touched; those pages are recorded as zero without
+// being read, which would fault each one in.
 void refresh_hot(Domain* d) {
     for (auto& [a, b] : d->hot) {
-        written_pages(a, b, [&](u64 pg) { d->hot_mem.erase(pg); }, WRITE_WATCH_FLAG_RESET);
+        written_pages(a, b, [&](u64 pg) {
+            d->hot_mem.erase(pg);
+            g_unwatched.insert(pg);
+        }, WRITE_WATCH_FLAG_RESET);
         for_each_committed(a, b, [&](u64 s, u64 e) {
             auto it = d->hot_mem.lower_bound(s);
+            auto w = g_unwatched.lower_bound(s);
             for (u64 pg = s; pg < e; pg += kPage) {
                 if (it != d->hot_mem.end() && it->first == pg) {
                     ++it;
                     continue;
                 }
-                it = std::next(d->hot_mem.emplace_hint(it, pg, read_page(pg)));
+                while (w != g_unwatched.end() && *w < pg) ++w;
+                bool data = w != g_unwatched.end() && *w == pg;
+                it = std::next(d->hot_mem.emplace_hint(it, pg, data ? read_page(pg) : nullptr));
             }
         });
     }
 }
 
 void reset_hot_watch(Domain* d) {
-    for (auto& [a, b] : d->hot) written_pages(a, b, [](u64) {}, WRITE_WATCH_FLAG_RESET);
+    for (auto& [a, b] : d->hot) written_pages(a, b, [](u64 pg) { g_unwatched.insert(pg); }, WRITE_WATCH_FLAG_RESET);
 }
 
 // m gets its own copy of every committed stack page of the domain.
@@ -838,3 +917,23 @@ bool cow_fault(u64 addr) {
 }
 
 }  // namespace lx::mm
+
+namespace lx {
+void hold_low_zone() {
+    // Each 64 MiB chunk, or the free parts of it where Windows already has
+    // something (process parameters and the like sit at the very bottom).
+    for (u64 c = 0; c < mm::kLowEnd; c += mm::kLowChunk) {
+        u64 a = c < mm::kLowStart ? mm::kLowStart : c, end = c + mm::kLowChunk;
+        while (a < end) {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi)) break;
+            u64 re = std::min<u64>(reinterpret_cast<u64>(mbi.BaseAddress) + mbi.RegionSize, end);
+            if (mbi.State == MEM_FREE) {
+                u64 s = (a + mm::kGranule - 1) & ~(mm::kGranule - 1), e = re & ~(mm::kGranule - 1);
+                if (s < e && VirtualAlloc(reinterpret_cast<void*>(s), e - s, MEM_RESERVE, PAGE_NOACCESS)) mm::g_low[s] = e;
+            }
+            a = re;
+        }
+    }
+}
+}  // namespace lx

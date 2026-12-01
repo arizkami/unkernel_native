@@ -744,6 +744,7 @@ i64 sys_clone(Thread* t, Frame* f, u64 flags, u64 newsp, u64 ptid, u64 ctid, u64
     if (thread) {
         nt->proc = p;
         ++p->refs;
+        p->threaded = true;
         {
             PLock l;
             p->threads.push_back(nt);

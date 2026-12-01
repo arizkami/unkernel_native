@@ -29,4 +29,9 @@ int run(const RunSpec& spec, std::string* what);
 // True if the first bytes of a file are an x86-64 ELF executable header.
 bool is_elf(std::string_view head);
 
+// Call first thing in main: keeps the low 2 GiB of the address space free
+// of Windows allocations (kernel RAM, heaps, thread stacks), so executables
+// linked at a fixed address (non-PIE, such as bun at 0x200000) can load.
+void hold_low_zone();
+
 }  // namespace lx

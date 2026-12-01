@@ -96,6 +96,8 @@ struct Region {
     Process* owner = nullptr;
 };
 bool region_info(u64 addr, Region* out);
+// The text of /proc/PID/maps for p's mappings.
+std::string maps_text(Process* p);
 // True if nothing is mapped in [a, b) and the range can be mapped.
 bool range_free(u64 a, u64 b);
 
@@ -168,6 +170,7 @@ struct Process {
     Process* parent = nullptr;
     std::vector<Process*> children;
     std::vector<Thread*> threads;
+    std::atomic<bool> threaded{false};  // ever had a second thread
     std::atomic<bool> exiting{false};
     std::atomic<bool> kill_pending{false};
     int exit_status = 0;    // wait(2) encoding
@@ -332,8 +335,10 @@ Process* find_process(int pid);
 bool bounce_call(Thread* t, u64 nr, Frame* f, i64* ret);
 
 inline bool dom::in_domain(Thread* t) {
+    // A thread of a threaded process may block in a call when a sibling
+    // forks: it must not keep residency then, so those always bounce too.
     Process* p = t->proc->lender ? t->proc->lender : t->proc;
-    return p->dom != nullptr;
+    return p->dom != nullptr || t->proc->threaded;
 }
 
 }  // namespace lx

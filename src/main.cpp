@@ -18,6 +18,7 @@
 #include "host.hpp"
 #include "initramfs.hpp"
 #include "kernel.hpp"
+#include "linux/lx_run.hpp"
 #include "shell.hpp"
 #include "shell_util.hpp"
 #include "unet.hpp"
@@ -430,6 +431,7 @@ void boot(void* p) {
 }  // namespace
 
 int main() {
+    lx::hold_low_zone();
     host::console_init();
     Boot b;
     if (!parse_args(b.opts)) return 0;

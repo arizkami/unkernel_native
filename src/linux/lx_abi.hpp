@@ -187,11 +187,10 @@ struct epoll_event_x86 {  // packed on x86-64
 };
 #pragma pack(pop)
 static_assert(sizeof(epoll_event_x86) == 12);
-struct epoll_event_generic {
-    std::uint32_t events;
-    std::uint32_t pad;
-    std::uint64_t data;
-};
+// LKL is compiled by an x86-64 compiler, so its uapi EPOLL_PACKED (keyed on
+// __x86_64__) applies too: the kernel's layout is the packed one. A padded
+// struct here would cut epoll data to its low 32 bits (Bun keeps pointers there).
+using epoll_event_generic = epoll_event_x86;
 
 struct timespec {
     std::int64_t tv_sec, tv_nsec;

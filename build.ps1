@@ -161,6 +161,65 @@ Invoke-Native $lldLink (@("/nologo", "/machine:x64", "/subsystem:console", "/deb
     "/out:$(Join-Path $Bin 'unkernel.exe')") + $objects + @($lklObj,
     "libcmt.lib", "libcpmt.lib", "kernel32.lib", "user32.lib", "shell32.lib", "advapi32.lib", "synchronization.lib", "ws2_32.lib", "iphlpapi.lib", "bcrypt.lib"))
 
+# lld-link emits a few base relocations of type 0xF (not a valid x64 type) over
+# plain data from lkl.o. Windows then cannot relocate the image, loads it at its
+# preferred base and turns ASLR off for the whole process, so the stack, heap
+# and PEB land in the low 4 GiB where fixed-address Linux executables (bun at
+# 0x200000) must go. Those sites hold no pointers: make the entries no-ops.
+function Repair-BaseRelocs($exe) {
+    $b = [IO.File]::ReadAllBytes($exe)
+    $pe = [BitConverter]::ToInt32($b, 0x3c)
+    $nsec = [BitConverter]::ToUInt16($b, $pe + 6)
+    $optsz = [BitConverter]::ToUInt16($b, $pe + 20)
+    $opt = $pe + 24
+    $rva = [BitConverter]::ToUInt32($b, $opt + 112 + 5 * 8)
+    $size = [BitConverter]::ToUInt32($b, $opt + 112 + 5 * 8 + 4)
+    $off = -1
+    for ($i = 0; $i -lt $nsec; $i++) {
+        $s = $opt + $optsz + $i * 40
+        $va = [BitConverter]::ToUInt32($b, $s + 12)
+        $vs = [BitConverter]::ToUInt32($b, $s + 8)
+        if ($rva -ge $va -and $rva -lt $va + $vs) { $off = [BitConverter]::ToUInt32($b, $s + 20) + ($rva - $va) }
+    }
+    if ($off -lt 0) { return }
+    # Rebuild the table from the DIR64 entries alone, one block per page in
+    # ascending page order (lld also leaves a block out of order).
+    $fixed = 0
+    $pages = New-Object 'System.Collections.Generic.SortedDictionary[uint32, System.Collections.Generic.List[uint16]]'
+    $o = $off
+    while ($o -lt $off + $size) {
+        $page = [BitConverter]::ToUInt32($b, $o)
+        $blk = [BitConverter]::ToUInt32($b, $o + 4)
+        if ($blk -lt 8) { break }
+        for ($e = $o + 8; $e -lt $o + $blk; $e += 2) {
+            $v = [BitConverter]::ToUInt16($b, $e)
+            $type = $v -shr 12
+            if ($type -eq 10) {
+                if (-not $pages.ContainsKey($page)) { $pages[$page] = New-Object System.Collections.Generic.List[uint16] }
+                $pages[$page].Add($v)
+            } elseif ($type -ne 0) { $fixed++ }
+        }
+        $o += $blk
+    }
+    $out = New-Object System.Collections.Generic.List[byte]
+    foreach ($kv in $pages.GetEnumerator()) {
+        $keep = $kv.Value
+        $keep.Sort()
+        if ($keep.Count % 2) { $keep.Add(0) }
+        $out.AddRange([BitConverter]::GetBytes([uint32]$kv.Key))
+        $out.AddRange([BitConverter]::GetBytes([uint32](8 + 2 * $keep.Count)))
+        foreach ($v in $keep) { $out.AddRange([BitConverter]::GetBytes([uint16]$v)) }
+    }
+    if ($fixed) {
+        for ($i = 0; $i -lt $size; $i++) { $b[$off + $i] = 0 }
+        $out.CopyTo($b, $off)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$out.Count), 0, $b, $opt + 112 + 5 * 8 + 4, 4)
+        [IO.File]::WriteAllBytes($exe, $b)
+        Write-Host "    dropped $fixed invalid base relocation(s)"
+    }
+}
+Repair-BaseRelocs (Join-Path $Bin "unkernel.exe")
+
 Copy-Item $lklObj (Join-Path $Bin "lkl.o") -Force
 Copy-Item (Join-Path $KernelOut "kernel.config") (Join-Path $Bin "kernel.config") -Force
 

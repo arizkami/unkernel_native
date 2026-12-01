@@ -6,12 +6,13 @@
 // one address space. What is left is handled here:
 //   - legacy x86 calls asm-generic dropped (open, stat, fork, poll, ...),
 //     translated to their *at / 2 successors;
-//   - structures laid out differently on x86-64 (stat, epoll_event);
+//   - structures laid out differently on x86-64 (stat);
 //   - everything that needs an address space or a CPU context, which LKL
 //     does not have: mmap and friends, clone/exec/exit/wait, signals,
 //     futexes, arch_prctl, thread ids.
 #include <intrin.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -510,6 +511,10 @@ i64 do_syscall(Thread* t, Frame* f, void* xsave, int* mode) {
         case X_get_robust_list: return -abi::ENOSYS;
         case X_rseq: return -abi::ENOSYS;
         case X_clone3: return -abi::ENOSYS;
+        // io_uring_setup/enter/register: the rings are MAP_SHARED pages of the
+        // kernel's, which a private mapping of the fd cannot be. Callers
+        // (libuv in Node) fall back to epoll and thread pools.
+        case 425: case 426: case 427: return -abi::ENOSYS;
         case X_clone: return sys_clone(t, f, a1, a2, a3, a4, a5);
         case X_fork: return sys_clone(t, f, abi::SIGCHLD, 0, 0, 0, 0);
         case X_vfork: return sys_clone(t, f, abi::CLONE_VM | abi::CLONE_VFORK | abi::SIGCHLD, 0, 0, 0, 0);
@@ -625,6 +630,49 @@ void trace(Thread* t, u64 nr, const Frame& in, i64 ret) {
     }
 }
 
+// /proc/PID/maps of the calling process. LKL tasks have no mm, so the
+// kernel's own file is missing; glibc's pthread_getattr_np needs it to find
+// the main thread's stack (JavaScriptCore and V8 abort without it). Served
+// from an unlinked file holding the text of our region map.
+bool proc_override(Thread* t, u64 nr, const Frame* f, i64* ret) {
+    if (nr != X_open && nr != X_openat) return false;
+    u64 path = nr == X_open ? f->rdi : f->rsi;
+    u64 flags = nr == X_open ? f->rsi : f->rdx;
+    std::string s;
+    if (!user_string(path, &s) || s.rfind("/proc/", 0) != 0) return false;
+    Process* p = t->proc;
+    std::string rest;
+    for (const std::string& pre : {std::string("/proc/self/"), std::string("/proc/thread-self/"),
+                                   "/proc/" + std::to_string(p->pid) + "/"})
+        if (s.rfind(pre, 0) == 0) rest = s.substr(pre.size());
+    if (rest != "maps") return false;
+    std::string text = mm::maps_text(p);
+    // memfd_create is ENOSYS in LKL (no shmem): use an unnamed tmpfs file,
+    // or a named one unlinked at once where O_TMPFILE is refused.
+    constexpr i64 kRdwr = 02, kCreat = 0100, kExcl = 0200, kTmpfile = 020200000;
+    const i64 cloexec = flags & abi::O_CLOEXEC;
+    i64 fd = -1;
+    for (const char* dir : {"/dev/shm", "/tmp", "/dev"}) {
+        fd = lkl(nr::openat, kAtFdcwd, ip(dir), kTmpfile | kRdwr | cloexec, 0600);
+        if (fd >= 0) break;
+    }
+    if (fd < 0) {
+        static std::atomic<u64> seq{0};
+        std::string name = "/dev/.unkernel-maps-" + std::to_string(p->pid) + "-" + std::to_string(seq++);
+        fd = lkl(nr::openat, kAtFdcwd, ip(name.c_str()), kRdwr | kCreat | kExcl | cloexec, 0600);
+        if (fd >= 0) lkl(nr::unlinkat, kAtFdcwd, ip(name.c_str()), 0);
+    }
+    if (fd < 0) return false;
+    for (std::size_t done = 0; done < text.size();) {
+        i64 n = lkl(nr::write, fd, ip(text.data() + done), static_cast<i64>(text.size() - done));
+        if (n <= 0) break;
+        done += static_cast<std::size_t>(n);
+    }
+    lkl(nr::lseek, fd, 0, 0);
+    *ret = fd;
+    return true;
+}
+
 bool is_restart(i64 r) {
     return r == -abi::ERESTARTSYS || r == -abi::ERESTARTNOINTR || r == -abi::ERESTARTNOHAND ||
            r == -abi::ERESTART_RESTARTBLOCK;
@@ -652,7 +700,10 @@ extern "C" int lx_dispatch(lx::Frame* f, void* xsave) {
     i64 ret = 0;
     for (int tries = 0;; ++tries) {
         f->rax = nr;
-        if (!dom::in_domain(t) || !bounce_call(t, nr, f, &ret)) ret = do_syscall(t, f, xsave, &mode);
+        if (proc_override(t, nr, f, &ret)) {
+        } else if (!dom::in_domain(t) || !bounce_call(t, nr, f, &ret)) {
+            ret = do_syscall(t, f, xsave, &mode);
+        }
         if (mode == kFullRestore) break;
         if (is_restart(ret) || ret == -abi::EINTR || ret == -abi::EPIPE) drain_lkl(t);
         if (is_restart(ret)) {
