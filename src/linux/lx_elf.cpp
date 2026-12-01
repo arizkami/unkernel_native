@@ -71,6 +71,10 @@ int map_image(Process* p, int fd, const abi::Ehdr& eh, const std::vector<abi::Ph
         if (r < 0) return static_cast<int>(r);
     } else {
         in_arena = false;
+        if (main_exe) {
+            p->fixed_image = true;
+            share_fixed(p, lo, hi + kBrkGapOutside);
+        }
     }
 
     for (const abi::Phdr& h : ph) {

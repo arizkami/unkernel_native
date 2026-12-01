@@ -422,6 +422,7 @@ u64 reserve(u64 len, u64 hint, u64 close_to, u64 align) {
                 auto r = g_regions.lower_bound(x);
                 if (r != g_regions.end() && r->first < x + n * kGranule) return false;
                 if (r != g_regions.begin() && std::prev(r)->second.end > x) return false;
+                if (in_cow(x, x + n * kGranule)) return false;  // another member's addresses
                 for (u64 k = 0; k < n; ++k) {
                     u64 g = x + k * kGranule;
                     if (!g_outside.count(g) && !take_low(g)) return false;
@@ -849,6 +850,70 @@ void dom_fork(Process* p, Process* c, const std::vector<std::pair<u64, u64>>& ho
     save_hot(d, c);
     for (const SavedRegion& r : c->view.regions)
         if (r.prot & abi::PROT_WRITE) set_prot(r.start, r.end, r.prot);
+}
+
+bool dom_share(Process* p, u64 a, u64 b, const std::vector<std::pair<u64, u64>>& alt) {
+    Lock l;
+    if (p->lender || p->dom) return false;
+    // Who is in the way: a live mapping of another process, or a domain's ranges.
+    Process* q = nullptr;
+    auto it = g_regions.upper_bound(a);
+    if (it != g_regions.begin() && std::prev(it)->second.end > a) --it;
+    for (; it != g_regions.end() && it->first < b; ++it) {
+        if (it->second.owner == p) continue;
+        if (q && it->second.owner != q) return false;
+        q = it->second.owner;
+    }
+    Domain* d = nullptr;
+    for (u64 cur = a, e; cur < b; cur = e) {
+        Domain* x = cow_at(cur, b, &e);
+        if (x && d && x != d) return false;
+        if (x) d = x;
+    }
+    if (q && q->dom) {
+        if (d && d != q->dom) return false;
+        d = q->dom;
+    }
+    if (!q && !d) return false;
+    if (!d) {
+        d = new Domain;
+        d->members.push_back(q);
+        d->resident = q;
+        q->dom = d;
+        g_domains.push_back(d);
+    }
+    // The resident's private mappings outside the arena join the ranges: the
+    // image, its brk and stub pools are what a second instance maps again.
+    std::vector<std::pair<u64, u64>> add{{a, b}};
+    for (auto& [s, r] : g_regions)
+        if (r.owner != p && r.owner->dom == d && !(r.flags & abi::MAP_SHARED) && !in_arena(s, r.end))
+            add.emplace_back(s, r.end);
+    for (auto& [s, e] : add) add_range(d, s, e);
+    for (auto [s, e] : alt) {
+        s = page_down(s);
+        e = page_up(e);
+        for (auto& [rs, re] : d->ranges)
+            if (s < re && e > rs) add_interval(d->hot, std::max(s, rs), std::min(e, re));
+    }
+    p->view = View{};
+    p->dom = d;
+    d->members.push_back(p);
+    cow_update(d);
+    refresh_hot(d);
+    for (const SavedRegion& r : collect(d, false))
+        if (r.prot & abi::PROT_WRITE) set_prot(r.start, r.end, r.prot);
+    // Take over once the resident's threads are blocked (they bounce, see dom::in_domain).
+    ++d->waiting;
+    while (p->dom == d && d->resident != p) {
+        if (!d->resident || d->resident->active == 0) {
+            dom_swap(p);
+            break;
+        }
+        wait_domain(50);
+    }
+    if (p->dom == d) --d->waiting;
+    wake_domain();
+    return true;
 }
 
 void dom_swap(Process* x) {

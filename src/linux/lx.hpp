@@ -130,6 +130,13 @@ void wake_domain();
 // if needed, with p's current mappings.
 // hot_stacks: extra ranges that must stay writable (the threads' signal stacks).
 void dom_fork(Process* p, Process* c, const std::vector<std::pair<u64, u64>>& hot_stacks);
+// p (in no domain) maps [a, b) at a fixed address where another process has
+// memory: a second instance of a fixed-address executable. p joins that
+// process's domain, extended over [a, b) and its mappings outside the arena,
+// and becomes resident once that process has no active threads. False if no
+// other process is in the way, or two are. alt: the signal stacks of all
+// threads, kept writable like the stacks of fork domains.
+bool dom_share(Process* p, u64 a, u64 b, const std::vector<std::pair<u64, u64>>& alt);
 // Makes p resident (memory lock held; the current resident has no active threads).
 void dom_swap(Process* p);
 // p leaves its domain (exec or exit); the domain dissolves at one member.
@@ -171,6 +178,7 @@ struct Process {
     std::vector<Process*> children;
     std::vector<Thread*> threads;
     std::atomic<bool> threaded{false};  // ever had a second thread
+    bool fixed_image = false;           // its executable is linked at a fixed address
     std::atomic<bool> exiting{false};
     std::atomic<bool> kill_pending{false};
     int exit_status = 0;    // wait(2) encoding
@@ -319,6 +327,9 @@ i64 wait_until(Thread* t, u64 timeout_ms, const std::function<bool(DWORD)>& slic
 int restart_disposition(Thread* t, i64 ret);
 i64 sys_clone(Thread* t, Frame* f, u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls);
 i64 sys_execve(Thread* t, Frame* f, u64 path, u64 argv, u64 envp);
+// Before p maps its fixed-address executable over [a, b): shares the
+// addresses with a process already there (mm::dom_share).
+void share_fixed(Process* p, u64 a, u64 b);
 i64 sys_wait4(Thread* t, i64 pid, u64 status, int options, u64 rusage);
 i64 sys_waitid(Thread* t, int idtype, i64 id, u64 info, int options);
 i64 sys_kill(Thread* t, i64 pid, int sig);
@@ -337,8 +348,10 @@ bool bounce_call(Thread* t, u64 nr, Frame* f, i64* ret);
 inline bool dom::in_domain(Thread* t) {
     // A thread of a threaded process may block in a call when a sibling
     // forks: it must not keep residency then, so those always bounce too.
+    // So do processes of a fixed-address executable, which another instance
+    // of it may have to share addresses with while they wait for it.
     Process* p = t->proc->lender ? t->proc->lender : t->proc;
-    return p->dom != nullptr || t->proc->threaded;
+    return p->dom != nullptr || t->proc->threaded || t->proc->fixed_image;
 }
 
 }  // namespace lx

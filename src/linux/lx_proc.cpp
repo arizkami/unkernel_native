@@ -348,6 +348,7 @@ void do_exec(Thread* t) {
     t->altstack = abi::stack_t{0, abi::SS_DISABLE, 0, 0};
     t->fs_base = 0;
     p->brk_start = p->brk_cur = p->brk_limit = 0;
+    p->fixed_image = false;
     Image img;
     std::string err;
     int r = load_program(p, path, argv, envp, &img, &err);
@@ -764,6 +765,7 @@ i64 sys_clone(Thread* t, Frame* f, u64 flags, u64 newsp, u64 ptid, u64 ctid, u64
     c->brk_cur = p->brk_cur;
     c->brk_limit = p->brk_limit;
     c->exe = p->exe;
+    c->fixed_image = p->fixed_image;
     std::memcpy(c->actions, p->actions, sizeof c->actions);
     if (!vfork) {
         std::vector<std::pair<u64, u64>> alt;
@@ -846,6 +848,20 @@ i64 sys_execve(Thread* t, Frame* f, u64 path, u64 argv, u64 envp) {
     t->exec_envp = std::move(e);
     t->exec_pending = true;
     lx_longjmp(&t->exit_jb, kJmpExec);
+}
+
+void share_fixed(Process* p, u64 a, u64 b) {
+    std::vector<std::pair<u64, u64>> alt;
+    {
+        PLock l;
+        for (Process* q : g_procs) {
+            if (q == p || q->exited) continue;
+            for (Thread* o : q->threads)
+                if (!(o->altstack.ss_flags & abi::SS_DISABLE) && o->altstack.ss_size)
+                    alt.emplace_back(o->altstack.ss_sp, o->altstack.ss_sp + o->altstack.ss_size);
+        }
+    }
+    mm::dom_share(p, a, b, alt);
 }
 
 static bool wait_match(Process* c, i64 pid) { return pid == -1 || pid == 0 || pid < -1 || c->pid == pid; }
