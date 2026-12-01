@@ -170,6 +170,7 @@ void close_cloexec_fds() {
 void notify_exit(Process* p) {
     bool drop_parent_ref = false;
     std::vector<Process*> orphans;
+    int lkl_tid = 0;
     {
         PLock l;
         p->exited = true;
@@ -185,6 +186,15 @@ void notify_exit(Process* p) {
                 par->children.erase(std::remove(par->children.begin(), par->children.end(), p),
                                     par->children.end());
                 drop_parent_ref = true;
+            } else if (!par->threads.empty() &&
+                       std::all_of(par->threads.begin(), par->threads.end(),
+                                   [](Thread* o) { return (o->sigmask & sigbit(abi::SIGCHLD)) != 0; })) {
+                // Blocked everywhere: only signalfd, sigtimedwait or a later
+                // unblock can take it, and those look in LKL.
+                if (!par->chld_set) par->chld = {p->pid, p->exit_status};  // later ones merge, as in Linux
+                par->chld_set = true;
+                lkl_tid = par->threads.front()->tid;
+                par->lkl_signal_hint = true;
             } else {
                 par->pending |= sigbit(abi::SIGCHLD);
             }
@@ -194,6 +204,10 @@ void notify_exit(Process* p) {
         }
     }
     for (Process* c : orphans) unref(c);
+    if (lkl_tid) {
+        lkl(nr::tgkill, lkl_tid, lkl_tid, abi::SIGCHLD);
+        ++g_sig_epoch;
+    }
     SetEvent(p->exited_event);
     if (drop_parent_ref) unref(p);
 }
@@ -476,6 +490,10 @@ void drain_lkl(Thread* t) {
         i64 r = lkl(nr::rt_sigtimedwait, reinterpret_cast<i64>(&set), reinterpret_cast<i64>(&info),
                     reinterpret_cast<i64>(&ts), 8);
         if (r <= 0 || r > abi::NSIG) break;
+        if (r == abi::SIGCHLD) {  // unblocked: the handler gets it, not signalfd
+            int c, pid, st;
+            chld_info(t->proc, &c, &pid, &st);
+        }
         t->pending |= sigbit(static_cast<int>(r));
     }
     t->seen_epoch = g_sig_epoch.load();
@@ -862,6 +880,18 @@ void share_fixed(Process* p, u64 a, u64 b) {
         }
     }
     mm::dom_share(p, a, b, alt);
+}
+
+bool chld_info(Process* p, int* code, int* pid, int* status) {
+    if (!p->chld_set.load()) return false;
+    PLock l;
+    if (!p->chld_set) return false;
+    auto [cpid, st] = p->chld;
+    p->chld_set = false;
+    *pid = cpid;
+    *code = (st & 0x7f) == 0 ? 1 /* CLD_EXITED */ : (st & 0x80) ? 3 /* CLD_DUMPED */ : 2 /* CLD_KILLED */;
+    *status = (st & 0x7f) == 0 ? (st >> 8) & 0xff : st & 0x7f;
+    return true;
 }
 
 static bool wait_match(Process* c, i64 pid) { return pid == -1 || pid == 0 || pid < -1 || c->pid == pid; }

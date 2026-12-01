@@ -27,7 +27,7 @@ namespace {
 
 // x86-64 syscall numbers handled here.
 enum X : int {
-    X_open = 2, X_stat = 4, X_fstat = 5, X_lstat = 6, X_poll = 7, X_mmap = 9, X_mprotect = 10,
+    X_read = 0, X_open = 2, X_stat = 4, X_fstat = 5, X_lstat = 6, X_poll = 7, X_mmap = 9, X_mprotect = 10,
     X_munmap = 11, X_brk = 12, X_rt_sigaction = 13, X_rt_sigprocmask = 14, X_rt_sigreturn = 15,
     X_access = 21, X_pipe = 22, X_select = 23, X_sched_yield = 24, X_mremap = 25, X_msync = 26,
     X_mincore = 27, X_madvise = 28, X_shmget = 29, X_shmat = 30, X_shmctl = 31, X_dup2 = 33,
@@ -678,6 +678,42 @@ bool is_restart(i64 r) {
            r == -abi::ERESTART_RESTARTBLOCK;
 }
 
+// A SIGCHLD that read(2) took from a signalfd or rt_sigtimedwait returned
+// comes from LKL without siginfo: fill in the child's (see chld_info).
+void fix_chld_info(Thread* t, u64 nr, u64 a1, u64 a2, i64 ret) {
+    constexpr int kSigchld = abi::SIGCHLD;
+    if (nr == X_rt_sigtimedwait) {
+        if (ret != kSigchld || !writable(a2, sizeof(abi::siginfo))) return;
+        auto* si = uptr<abi::siginfo>(a2);
+        int code, pid, st;
+        if (si->si_code == 0 && si->kill.pid == 0 && chld_info(t->proc, &code, &pid, &st)) {
+            si->si_code = code;
+            si->kill.pid = pid;
+            si->kill.status = st;
+        }
+        return;
+    }
+    if (nr != X_read || ret % 128 || !writable(a2, static_cast<u64>(ret))) return;
+    char path[32], link[32] = {};
+    std::snprintf(path, sizeof path, "/proc/self/fd/%d", static_cast<int>(a1));
+    if (lkl(nr::readlinkat, kAtFdcwd, ip(path), ip(link), sizeof link - 1) <= 0 ||
+        std::strcmp(link, "anon_inode:[signalfd]") != 0)
+        return;
+    for (i64 off = 0; off < ret; off += 128) {
+        auto* r = uptr<std::uint8_t>(a2 + static_cast<u64>(off));  // struct signalfd_siginfo
+        std::uint32_t signo, rpid;
+        std::int32_t rcode;
+        std::memcpy(&signo, r, 4);
+        std::memcpy(&rcode, r + 8, 4);
+        std::memcpy(&rpid, r + 12, 4);
+        int code, pid, st;
+        if (signo != kSigchld || rcode != 0 || rpid != 0 || !chld_info(t->proc, &code, &pid, &st)) continue;
+        std::memcpy(r + 8, &code, 4);   // ssi_code
+        std::memcpy(r + 12, &pid, 4);   // ssi_pid
+        std::memcpy(r + 40, &st, 4);    // ssi_status
+    }
+}
+
 }  // namespace
 }  // namespace lx
 
@@ -690,6 +726,7 @@ extern "C" int lx_dispatch(lx::Frame* f, void* xsave) {
     f->rip = patch::resume_rip(f->ret);
     _mm_setcsr(0x1f80);
     const u64 nr = f->rax;
+    const u64 a1 = f->rdi, a2 = f->rsi;
     const bool tr = trace_on();
     Frame in;
     if (tr) {
@@ -720,6 +757,7 @@ extern "C" int lx_dispatch(lx::Frame* f, void* xsave) {
         f->rax = static_cast<u64>(ret);
         break;
     }
+    if (ret > 0 && mode != kFullRestore && t->proc->chld_set.load()) fix_chld_info(t, nr, a1, a2, ret);
     if (tr) trace(t, nr, in, mode == kFullRestore ? static_cast<i64>(f->rax) : ret);
     maybe_drain(t);
     if (t->proc->kill_pending) process_exit(t, abi::SIGKILL);

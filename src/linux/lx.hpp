@@ -198,6 +198,10 @@ struct Process {
     abi::k_sigaction actions[abi::NSIG + 1] = {};
     std::atomic<u64> pending{0};
     std::atomic<bool> lkl_signal_hint{false};
+    // The exit (pid, wait status) behind a SIGCHLD that waits in LKL for
+    // signalfd or sigtimedwait, which see no siginfo from LKL (see chld_info).
+    std::pair<int, int> chld{0, 0};  // guarded by the process lock
+    std::atomic<bool> chld_set{false};
 
     // vfork child (CLONE_VM) running in the parent's memory until exec or exit
     Process* lender = nullptr;
@@ -339,6 +343,10 @@ i64 sys_futex(Thread* t, u64 uaddr, int op, std::uint32_t val, u64 timeout, u64 
 // redirected to a handler (full restore needed).
 bool deliver_signals(Thread* t, Frame* f, void* xsave);
 i64 sigreturn(Thread* t, Frame* f, void* xsave);
+// LKL queues no siginfo for signals (its tasks are kernel threads), so a
+// SIGCHLD read from it says nothing about the child. Fills in what
+// notify_exit recorded, once: CLD_* code, pid, status. False if nothing is.
+bool chld_info(Process* p, int* code, int* pid, int* status);
 Process* find_process(int pid);
 
 // lx_bounce.cpp: blocking syscalls of fork-domain members run on host copies

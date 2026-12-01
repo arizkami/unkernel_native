@@ -372,6 +372,19 @@ bool bounce_call(Thread* t, u64 nr, Frame* f, i64* ret) {
             *ret = r;
             return true;
         }
+        case 128: {  // rt_sigtimedwait (sigwaitinfo, sigtimedwait), when nothing is pending here already
+            u64 set;
+            abi::timespec ts{};
+            if (a4 != 8 || !copy_in(&set, a1, 8) || (a3 && !copy_in(&ts, a3, 16))) return false;
+            if ((t->pending.load() | t->proc->pending.load()) & set) return false;
+            abi::siginfo info{};
+            i64 r = unheld(t, [&] {
+                return lkl(nr::rt_sigtimedwait, ip(&set), ip(&info), a3 ? ip(&ts) : 0, 8);
+            });
+            if (r > 0 && a2 && writable(a2, sizeof info)) std::memcpy(reinterpret_cast<void*>(a2), &info, sizeof info);
+            *ret = r;
+            return true;
+        }
         case 73:  // flock
             *ret = unheld(t, [&] { return lkl(nr::flock, fd, static_cast<i64>(a2)); });
             return true;
